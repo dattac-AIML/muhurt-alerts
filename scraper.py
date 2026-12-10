@@ -2,6 +2,7 @@ import os
 import re
 import time
 from datetime import datetime, timedelta
+from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from zoneinfo import ZoneInfo
 import requests
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -46,6 +47,16 @@ def build_url(base_url, target_date, geoname_id=GEONAME_ID):
     clean_base = base_url.split("#", 1)[0]
     date_param = target_date.strftime("%d/%m/%Y")
     return f"{clean_base}?geoname-id={geoname_id}&date={date_param}"
+
+
+def ensure_geoname_in_url(url, geoname_id=GEONAME_ID):
+    parsed = urlparse(url)
+    params = parse_qs(parsed.query, keep_blank_values=True)
+    if "geoname-id" not in params:
+        params["geoname-id"] = [str(geoname_id)]
+        new_query = urlencode(params, doseq=True)
+        return urlunparse(parsed._replace(query=new_query))
+    return url
 
 
 def make_tz_dt(d, t, tz):
@@ -123,11 +134,15 @@ def select_date_in_ui(page, name, target_date, current_lines):
         with page.expect_navigation(wait_until="domcontentloaded", timeout=12000):
             go_btn.first.click()
     except PlaywrightTimeoutError:
-        # In-place DOM update without full navigation
         pass
 
     page.wait_for_load_state("domcontentloaded", timeout=15000)
     page.wait_for_timeout(3500)
+
+    fixed_url = ensure_geoname_in_url(page.url, GEONAME_ID)
+    if fixed_url != page.url:
+        page.goto(fixed_url, wait_until="domcontentloaded", timeout=35000)
+        page.wait_for_timeout(4000)
 
     updated_lines = extract_lines_from_page(page)
     after_text = "\n".join(updated_lines[:80])
@@ -136,6 +151,10 @@ def select_date_in_ui(page, name, target_date, current_lines):
         f"[{name}] After UI date select -> url={page.url} | anchor={new_anchor} | changed={after_text != before_text}",
         flush=True,
     )
+    if new_anchor != target_date:
+        print(f"[{name}] First 25 lines after UI select:", flush=True)
+        for sample in updated_lines[:25]:
+            print(f"  {sample}", flush=True)
     return updated_lines if after_text != before_text else current_lines
 
 
