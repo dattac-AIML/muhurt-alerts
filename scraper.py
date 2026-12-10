@@ -93,7 +93,7 @@ def load_page_lines(page, url, retries=2):
     return []
 
 
-def select_date_in_ui(page, name, target_date, current_lines):
+def select_date_in_ui(page, name, base_url, target_date, current_lines):
     before_text = "\n".join(current_lines[:80])
     date_btn = page.locator("#dpDateButtonId")
     if date_btn.count() == 0:
@@ -129,8 +129,17 @@ def select_date_in_ui(page, name, target_date, current_lines):
     page.wait_for_timeout(3500)
 
     updated_lines = extract_lines_from_page(page)
-    after_text = "\n".join(updated_lines[:80])
     new_anchor = detect_page_anchor_date(updated_lines, target_date)
+
+    # Re-apply geoname-id=5102727 with unencoded DD/MM/YYYY if location reset after Go
+    if f"geoname-id={GEONAME_ID}" not in page.url and new_anchor != target_date:
+        loc_url = build_url(base_url, target_date, GEONAME_ID)
+        page.goto(loc_url, wait_until="domcontentloaded", timeout=35000)
+        page.wait_for_timeout(4000)
+        updated_lines = extract_lines_from_page(page)
+        new_anchor = detect_page_anchor_date(updated_lines, target_date)
+
+    after_text = "\n".join(updated_lines[:80])
     print(
         f"[{name}] After UI date select -> url={page.url} | anchor={new_anchor} | changed={after_text != before_text}",
         flush=True,
@@ -148,7 +157,7 @@ def parse_page(page, name, base_url, target_date, tz, good_labels, block_vela=Fa
     anchor_date = detect_page_anchor_date(raw_lines, target_date)
 
     if anchor_date != target_date:
-        raw_lines = select_date_in_ui(page, name, target_date, raw_lines)
+        raw_lines = select_date_in_ui(page, name, base_url, target_date, raw_lines)
         anchor_date = detect_page_anchor_date(raw_lines, target_date)
 
     intervals = []
