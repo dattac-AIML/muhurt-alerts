@@ -1,5 +1,6 @@
 import os
 import re
+import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import requests
@@ -14,7 +15,7 @@ URLS = {
 }
 
 CHOGHADIYA_GOOD = ("Amrita", "Shubha", "Labha")
-PANCHAKA_GOOD = ("Good Muhurta",)
+PANCHAKA_GOOD = ("Good Muhurta", "Shubha")
 BAD_VELA = ("Vaar Vela", "Kaal Vela", "Kaal Ratri")
 
 TIME_RANGE_RE = re.compile(
@@ -22,72 +23,104 @@ TIME_RANGE_RE = re.compile(
 )
 
 
-def parse_row_date(time_str, explicit_month_day, base_date):
-    t = datetime.strptime(time_str, "%I:%M %p").time()
-    if explicit_month_day:
-        parsed = datetime.strptime(f"{explicit_month_day} {base_date.year}", "%b %d %Y").date()
-        # Handle Dec 31 -> Jan 1 year rollover
-        if parsed < base_date - timedelta(days=180):
-            parsed = parsed.replace(year=base_date.year + 1)
-        return datetime.combine(parsed, t, tzinfo=TZ)
-    return datetime.combine(base_date, t, tzinfo=TZ)
+def to_dt(time_str, explicit_md, base_date):
+    t = datetime.strptime(time_str.strip(), "%I:%M %p").time()
+    if explicit_md:
+        # Parse against leap year 2000 so "Feb 29" never fails before resolving the target year
+        md = datetime.strptime(f"{explicit_md.strip()} 2000", "%b %d %Y")
+        year = base_date.year + 1 if (md.month == 1 and base_date.month == 12) else base_date.year
+        d = datetime(year, md.month, md.day).date()
+        return datetime.combine(d, t, tzinfo=TZ, fold=0)
+    return datetime.combine(base_date, t, tzinfo=TZ, fold=0)
 
 
-def scrape_table_rows(page, url, good_labels, block_vela=False):
-    now = datetime.now(TZ)
-    base_date = now.date()
-    page.goto(url, wait_until="domcontentloaded", timeout=30000)
-    page.wait_for_selector("table tr", timeout=15000)
+def load_page_lines(page, url, retries=2):
+    for attempt in range(1, retries + 1):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=35000)
+            page.wait_for_timeout(4000)
+            return [
+                re.sub(r"\s+", " ", ln).strip()
+                for ln in page.inner_text("body").splitlines()
+                if ln.strip()
+            ]
+        except Exception as exc:
+            if attempt == retries:
+                raise
+            print(f"Retrying {url} (attempt {attempt} failed: {exc})...", flush=True)
+            time.sleep(3)
+    return []
 
-    # Extract each table row as clean text from the DOM
-    rows = page.eval_on_selector_all(
-        "table tr",
-        "els => els.map(e => e.innerText.replace(/\\s+/g, ' ').trim())"
-    )
 
+def parse_page(page, name, url, good_labels, block_vela=False):
+    base_date = datetime.now(TZ).date()
+    raw_lines = load_page_lines(page, url)
     intervals = []
     seen = set()
-    for row in rows:
-        m = TIME_RANGE_RE.search(row)
+
+    for i, line in enumerate(raw_lines):
+        m = TIME_RANGE_RE.search(line)
         if not m:
             continue
-        if not any(g in row for g in good_labels):
+
+        prev_line = raw_lines[i - 1] if i > 0 and not TIME_RANGE_RE.search(raw_lines[i - 1]) else ""
+        next_line = raw_lines[i + 1] if i + 1 < len(raw_lines) and not TIME_RANGE_RE.search(raw_lines[i + 1]) else ""
+        row_text = f"{prev_line} {line} {next_line}".strip()
+
+        if not any(g in row_text for g in good_labels):
             continue
-        if block_vela and any(v in row for v in BAD_VELA):
+        if block_vela and any(v in row_text for v in BAD_VELA):
             continue
 
-        start_str, end_str, next_day_str = m.groups()
-        start_dt = parse_row_date(start_str, None, base_date)
-        end_dt = parse_row_date(end_str, next_day_str, base_date)
+        start_str, end_str, next_day_md = m.groups()
+        if not next_day_md:
+            md_match = re.search(r",\s*([A-Z][a-z]{2}\s+\d{1,2})", row_text)
+            if md_match:
+                next_day_md = md_match.group(1)
 
-        # If start_dt is after midnight (e.g. 12:15 AM to 01:42 AM, Dec 11), shift start_dt to end_dt's date
-        if end_dt <= start_dt:
-            if next_day_str:
-                start_dt = datetime.combine(end_dt.date(), start_dt.time(), tzinfo=TZ)
+        start_dt = to_dt(start_str, None, base_date)
+        end_dt = to_dt(end_str, next_day_md, base_date)
+
+        # Compare UTC timestamps so DST spring-forward/fall-back transitions never invert order
+        if end_dt.timestamp() <= start_dt.timestamp():
+            if next_day_md:
+                start_dt = datetime.combine(end_dt.date(), start_dt.time(), tzinfo=TZ, fold=0)
             else:
-                end_dt += timedelta(days=1)
+                end_dt = datetime.combine(end_dt.date() + timedelta(days=1), end_dt.time(), tzinfo=TZ, fold=0)
 
-        label = row.split(start_str)[0].strip(" -•|")
-        key = (start_dt, end_dt, label)
+        label = (prev_line or line.split(start_str)[0]).strip(" -•|:")
+        key = (int(start_dt.timestamp()), int(end_dt.timestamp()), label)
         if key not in seen:
             seen.add(key)
             intervals.append((start_dt, end_dt, label))
 
-    intervals.sort(key=lambda x: x[0])
+    if not intervals:
+        print(f"[{name}] 0 matched intervals. Sample lines:", flush=True)
+        for sample in raw_lines[:25]:
+            print(f"  {sample}", flush=True)
+
+    intervals.sort(key=lambda x: x[0].timestamp())
     return intervals
 
 
 def find_overlaps(chog_list, panch_list):
-    now = datetime.now(TZ)
+    now_ts = datetime.now(TZ).timestamp()
+    seen_windows = set()
     overlaps = []
+
     for c_start, c_end, c_label in chog_list:
         for p_start, p_end, _ in panch_list:
-            start = max(c_start, p_start)
-            end = min(c_end, p_end)
-            if start < end and end > now:
-                alert_at = start if start > now else now + timedelta(seconds=10)
-                overlaps.append((alert_at, start, end, c_label))
-    overlaps.sort(key=lambda x: x[1])
+            start = c_start if c_start.timestamp() >= p_start.timestamp() else p_start
+            end = c_end if c_end.timestamp() <= p_end.timestamp() else p_end
+
+            if start.timestamp() < end.timestamp() and end.timestamp() > now_ts:
+                alert_at = start if start.timestamp() > now_ts else datetime.now(TZ) + timedelta(seconds=10)
+                win_key = (int(start.timestamp()), int(end.timestamp()))
+                if win_key not in seen_windows:
+                    seen_windows.add(win_key)
+                    overlaps.append((alert_at, start, end, c_label))
+
+    overlaps.sort(key=lambda x: x[1].timestamp())
     return overlaps
 
 
@@ -100,9 +133,9 @@ def schedule_ntfy(alert_dt, start_dt, end_dt, label):
             "Title": f"Combined Good Muhurat: {label}",
             "At": str(int(alert_dt.timestamp())),
             "Priority": "high",
-            "Tags": "sparkles,clock"
+            "Tags": "sparkles,clock",
         },
-        timeout=15
+        timeout=15,
     )
     resp.raise_for_status()
 
@@ -112,12 +145,11 @@ def main():
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            timezone_id="America/New_York"
+            timezone_id="America/New_York",
         )
         page = context.new_page()
-
-        chog = scrape_table_rows(page, URLS["choghadiya"], CHOGHADIYA_GOOD, block_vela=True)
-        panch = scrape_table_rows(page, URLS["panchaka"], PANCHAKA_GOOD, block_vela=False)
+        chog = parse_page(page, "choghadiya", URLS["choghadiya"], CHOGHADIYA_GOOD, block_vela=True)
+        panch = parse_page(page, "panchaka", URLS["panchaka"], PANCHAKA_GOOD, block_vela=False)
         browser.close()
 
     print("=== CHOGHADIYA (GOOD) ===", flush=True)
@@ -131,12 +163,15 @@ def main():
     combined = find_overlaps(chog, panch)
     print("=== COMBINED OVERLAPS (UPCOMING) ===", flush=True)
     if not combined:
-        print("  None remaining today.", flush=True)
+        print("  None remaining.", flush=True)
         return
 
     for alert_dt, s, e, lbl in combined:
         schedule_ntfy(alert_dt, s, e, lbl)
-        print(f"  QUEUED: {lbl} | {s.strftime('%b %d %I:%M %p')} -> {e.strftime('%b %d %I:%M %p')} (alert at {alert_dt.strftime('%I:%M %p')})", flush=True)
+        print(
+            f"  QUEUED: {lbl} | {s.strftime('%b %d %I:%M %p')} -> {e.strftime('%b %d %I:%M %p')} (alert at {alert_dt.strftime('%I:%M %p')})",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":
