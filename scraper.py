@@ -8,10 +8,11 @@ from playwright.sync_api import sync_playwright
 
 NTFY_TOPIC = os.environ["NTFY_TOPIC"]
 TZ = ZoneInfo("America/New_York")
+GEONAME_ID = "5102727"
 
-URLS = {
-    "choghadiya": "https://www.drikpanchang.com/muhurat/choghadiya.html?geoname-id=5102727",
-    "panchaka": "https://www.drikpanchang.com/muhurat/panchaka-rahita-muhurat.html?geoname-id=5102727",
+BASE_URLS = {
+    "choghadiya": "https://www.drikpanchang.com/muhurat/choghadiya.html",
+    "panchaka": "https://www.drikpanchang.com/muhurat/panchaka-rahita-muhurat.html",
 }
 
 CHOGHADIYA_GOOD = ("Amrita", "Shubha", "Labha")
@@ -30,6 +31,11 @@ TIME_RANGE_RE = re.compile(
 PAGE_DATE_RE = re.compile(
     r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+([A-Z][a-z]{2}\s+\d{1,2},\s+\d{4})\b"
 )
+
+
+def build_url(base_url, target_date):
+    date_param = target_date.strftime("%d/%m/%Y")
+    return f"{base_url}?geoname-id={GEONAME_ID}&date={date_param}"
 
 
 def make_tz_dt(d, t):
@@ -73,10 +79,10 @@ def load_page_lines(page, url, retries=2):
     return []
 
 
-def parse_page(page, name, url, good_labels, block_vela=False):
-    fallback_date = datetime.now(TZ).date()
+def parse_page(page, name, base_url, target_date, good_labels, block_vela=False):
+    url = build_url(base_url, target_date)
     raw_lines = load_page_lines(page, url)
-    anchor_date = detect_page_anchor_date(raw_lines, fallback_date)
+    anchor_date = detect_page_anchor_date(raw_lines, target_date)
 
     intervals = []
     seen = set()
@@ -106,8 +112,8 @@ def parse_page(page, name, url, good_labels, block_vela=False):
         end_dt = to_dt(end_str, next_day_md, anchor_date)
 
         if next_day_md:
-            # Post-midnight AM-to-AM windows (e.g., 12:15 AM to 01:57 AM, Dec 12) share the explicit end date;
-            # PM-to-AM windows (e.g., 10:15 PM to 12:32 AM, Dec 12) start on anchor_date and end on end_dt's date.
+            # Post-midnight AM-to-AM windows share the explicit end date;
+            # PM-to-AM windows start on anchor_date and end on end_dt's date.
             if start_dt.hour < 12:
                 start_dt = make_tz_dt(end_dt.date(), start_dt.time())
         elif end_dt.timestamp() <= start_dt.timestamp():
@@ -120,7 +126,7 @@ def parse_page(page, name, url, good_labels, block_vela=False):
             intervals.append((start_dt, end_dt, clean_label))
 
     if not intervals:
-        print(f"[{name}] 0 matched intervals (anchor={anchor_date}). Sample lines:", flush=True)
+        print(f"[{name}] 0 matched intervals (anchor={anchor_date}, url={url}). Sample lines:", flush=True)
         for sample in raw_lines[:25]:
             print(f"  {sample}", flush=True)
 
@@ -174,6 +180,8 @@ def schedule_ntfy(alert_dt, start_dt, end_dt, label):
 
 
 def main():
+    today_date = datetime.now(TZ).date()
+
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
@@ -181,8 +189,8 @@ def main():
             timezone_id="America/New_York",
         )
         page = context.new_page()
-        chog_anchor, chog = parse_page(page, "choghadiya", URLS["choghadiya"], CHOGHADIYA_GOOD, block_vela=True)
-        panch_anchor, panch = parse_page(page, "panchaka", URLS["panchaka"], PANCHAKA_GOOD, block_vela=False)
+        chog_anchor, chog = parse_page(page, "choghadiya", BASE_URLS["choghadiya"], today_date, CHOGHADIYA_GOOD, block_vela=True)
+        panch_anchor, panch = parse_page(page, "panchaka", BASE_URLS["panchaka"], today_date, PANCHAKA_GOOD, block_vela=False)
         browser.close()
 
     print(f"Page dates -> Choghadiya: {chog_anchor} | Panchaka: {panch_anchor}", flush=True)
