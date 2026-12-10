@@ -23,6 +23,10 @@ TIME_RANGE_RE = re.compile(
 )
 
 
+def make_tz_dt(d, t):
+    return datetime.combine(d, t, tzinfo=TZ).replace(fold=0)
+
+
 def to_dt(time_str, explicit_md, base_date):
     t = datetime.strptime(time_str.strip(), "%I:%M %p").time()
     if explicit_md:
@@ -30,8 +34,8 @@ def to_dt(time_str, explicit_md, base_date):
         md = datetime.strptime(f"{explicit_md.strip()} 2000", "%b %d %Y")
         year = base_date.year + 1 if (md.month == 1 and base_date.month == 12) else base_date.year
         d = datetime(year, md.month, md.day).date()
-        return datetime.combine(d, t, tzinfo=TZ, fold=0)
-    return datetime.combine(base_date, t, tzinfo=TZ, fold=0)
+        return make_tz_dt(d, t)
+    return make_tz_dt(base_date, t)
 
 
 def load_page_lines(page, url, retries=2):
@@ -84,9 +88,9 @@ def parse_page(page, name, url, good_labels, block_vela=False):
         # Compare UTC timestamps so DST spring-forward/fall-back transitions never invert order
         if end_dt.timestamp() <= start_dt.timestamp():
             if next_day_md:
-                start_dt = datetime.combine(end_dt.date(), start_dt.time(), tzinfo=TZ, fold=0)
+                start_dt = make_tz_dt(end_dt.date(), start_dt.time())
             else:
-                end_dt = datetime.combine(end_dt.date() + timedelta(days=1), end_dt.time(), tzinfo=TZ, fold=0)
+                end_dt = make_tz_dt(end_dt.date() + timedelta(days=1), end_dt.time())
 
         label = (prev_line or line.split(start_str)[0]).strip(" -•|:")
         key = (int(start_dt.timestamp()), int(end_dt.timestamp()), label)
