@@ -14,7 +14,7 @@ URLS = {
 }
 
 CHOGHADIYA_GOOD = ("Amrita", "Shubha", "Labha")
-PANCHAKA_GOOD = ("Shubha - Good",)
+PANCHAKA_GOOD = ("Good Muhurta", "Shubha")
 BAD_OVERLAPS = ("Vaar Vela", "Kaal Vela", "Kaal Ratri")
 
 def extract_intervals(page_text, good_labels):
@@ -23,11 +23,12 @@ def extract_intervals(page_text, good_labels):
     intervals = []
     seen_midnight_rollover = False
 
-    # Flatten whitespace so multi-line table cells parse cleanly
     clean_text = re.sub(r"\s+", " ", page_text)
     pattern = re.compile(
-        r"(Amrita - Best|Shubha - Good|Labha - Gain|Chara - Neutral|Roga - Evil|Udvega - Bad|Kala - Loss|Mrityu - Danger|Agni - Risk|Raja - Bad|Chora - Evil|Roga - Disease)"
-        r"\s+(\d{1,2}:\d{2}\s?[AP]M)\s+to\s+(\d{1,2}:\d{2}\s?[AP]M)(?:,\s+([A-Z][a-z]{2}\s+\d{1,2}))?"
+        r"(Amrita - Best|Shubha - Good|Labha - Gain|Chara - Neutral|Roga - Evil|Udvega - Bad|Kala - Loss|"
+        r"Good Muhurta|Mrityu Panchaka|Agni Panchaka|Raja Panchaka|Chora Panchaka|Roga Panchaka)"
+        r"(?:\s*-\s*|\s+)"
+        r"(\d{1,2}:\d{2}\s?[AP]M)\s+to\s+(\d{1,2}:\d{2}\s?[AP]M)(?:,\s+([A-Z][a-z]{2}\s+\d{1,2}))?"
         r"(?:\s+(Vaar Vela|Kaal Vela|Kaal Ratri))?"
     )
 
@@ -41,7 +42,6 @@ def extract_intervals(page_text, good_labels):
         start_t = datetime.strptime(start_str, "%I:%M %p").time()
         end_t = datetime.strptime(end_str, "%I:%M %p").time()
 
-        # Handle post-midnight windows belonging to the Hindu panchanga day
         start_date = today_date + timedelta(days=1) if (seen_midnight_rollover or start_t.hour < 5) else today_date
         if next_day_marker or end_t < start_t:
             seen_midnight_rollover = True
@@ -92,4 +92,22 @@ def main():
         page.wait_for_timeout(3000)
         chog_intervals = extract_intervals(page.inner_text("body"), CHOGHADIYA_GOOD)
 
-        page.goto(URLS["panchaka"], wait_until="domcontentloaded
+        page.goto(URLS["panchaka"], wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_timeout(3000)
+        panch_intervals = extract_intervals(page.inner_text("body"), PANCHAKA_GOOD)
+
+        browser.close()
+
+    print(f"Found {len(chog_intervals)} good Choghadiya windows and {len(panch_intervals)} good Panchaka Rahita windows.", flush=True)
+
+    combined = find_overlaps(chog_intervals, panch_intervals)
+    if not combined:
+        print("No remaining overlapping windows today.", flush=True)
+        return
+
+    for start_dt, end_dt, chog_name in combined:
+        schedule_ntfy(start_dt, end_dt, chog_name)
+        print(f"Scheduled overlap: {chog_name} | {start_dt.strftime('%I:%M %p')} - {end_dt.strftime('%I:%M %p')}", flush=True)
+
+if __name__ == "__main__":
+    main()
