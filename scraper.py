@@ -59,6 +59,14 @@ def detect_page_anchor_date(lines, fallback_date):
     return fallback_date
 
 
+def extract_lines_from_page(page):
+    return [
+        re.sub(r"\s+", " ", ln).strip()
+        for ln in page.inner_text("body").splitlines()
+        if ln.strip()
+    ]
+
+
 def to_dt(time_str, explicit_md, anchor_date, tz):
     t = datetime.strptime(time_str.strip(), "%I:%M %p").time()
     if explicit_md:
@@ -75,11 +83,7 @@ def load_page_lines(page, url, retries=2):
         try:
             page.goto(url, wait_until="domcontentloaded", timeout=35000)
             page.wait_for_timeout(4000)
-            return [
-                re.sub(r"\s+", " ", ln).strip()
-                for ln in page.inner_text("body").splitlines()
-                if ln.strip()
-            ]
+            return extract_lines_from_page(page)
         except Exception as exc:
             if attempt == retries:
                 raise
@@ -88,10 +92,45 @@ def load_page_lines(page, url, retries=2):
     return []
 
 
+def select_date_in_ui(page, target_date, current_lines):
+    before_text = "\n".join(current_lines[:80])
+    date_btn = page.locator("#dpDateButtonId")
+    if date_btn.count() == 0:
+        return current_lines
+
+    date_btn.first.click()
+    page.wait_for_timeout(800)
+
+    day_select = page.locator("#gregorianDayId")
+    if day_select.count() > 0:
+        day_select.first.select_option(value=str(target_date.day))
+
+    month_select = page.locator("#gregorianMonthId")
+    if month_select.count() > 0:
+        month_select.first.select_option(value=str(target_date.month))
+
+    year_select = page.locator("#gregorianYearId")
+    if year_select.count() > 0:
+        year_select.first.select_option(value=str(target_date.year))
+
+    go_btn = page.locator("input.dpSubmitButton.dpButton")
+    if go_btn.count() > 0:
+        go_btn.first.click()
+        page.wait_for_timeout(3500)
+
+    updated_lines = extract_lines_from_page(page)
+    after_text = "\n".join(updated_lines[:80])
+    return updated_lines if after_text != before_text else current_lines
+
+
 def parse_page(page, name, base_url, target_date, tz, good_labels, block_vela=False):
     url = build_url(base_url, target_date, GEONAME_ID)
     raw_lines = load_page_lines(page, url)
     anchor_date = detect_page_anchor_date(raw_lines, target_date)
+
+    if anchor_date != target_date:
+        raw_lines = select_date_in_ui(page, target_date, raw_lines)
+        anchor_date = detect_page_anchor_date(raw_lines, target_date)
 
     intervals = []
     seen = set()
