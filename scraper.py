@@ -7,12 +7,16 @@ import requests
 from playwright.sync_api import sync_playwright
 
 NTFY_TOPIC = os.environ["NTFY_TOPIC"]
-TZ = ZoneInfo("America/New_York")
 GEONAME_ID = "5102727"
+DEFAULT_TZ = ZoneInfo("America/New_York")
 
-BASE_URLS = {
-    "choghadiya": "https://www.drikpanchang.com/muhurat/choghadiya.html",
-    "panchaka": "https://www.drikpanchang.com/muhurat/panchaka-rahita-muhurat.html",
+GEONAME_TIMEZONES = {
+    "5102727": ZoneInfo("America/New_York"),  # Plainsboro, NJ
+}
+
+URLS = {
+    "choghadiya": f"https://www.drikpanchang.com/muhurat/choghadiya.html?geoname-id={GEONAME_ID}",
+    "panchaka": f"https://www.drikpanchang.com/muhurat/panchaka-rahita-muhurat.html?geoname-id={GEONAME_ID}",
 }
 
 CHOGHADIYA_GOOD = ("Amrita", "Shubha", "Labha")
@@ -28,37 +32,25 @@ STOP_MARKERS = (
 TIME_RANGE_RE = re.compile(
     r"(\d{1,2}:\d{2}\s?[AP]M)\s+to\s+(\d{1,2}:\d{2}\s?[AP]M)(?:,\s*([A-Z][a-z]{2}\s+\d{1,2}))?"
 )
-PAGE_DATE_RE = re.compile(
-    r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+([A-Z][a-z]{2}\s+\d{1,2},\s+\d{4})\b"
-)
 
 
-def build_url(base_url, target_date):
-    date_param = target_date.strftime("%d/%m/%Y")
-    return f"{base_url}?geoname-id={GEONAME_ID}&date={date_param}"
+def get_location_tz(geoname_id):
+    return GEONAME_TIMEZONES.get(str(geoname_id), DEFAULT_TZ)
 
 
-def make_tz_dt(d, t):
-    return datetime.combine(d, t, tzinfo=TZ).replace(fold=0)
+def make_tz_dt(d, t, tz):
+    return datetime.combine(d, t, tzinfo=tz).replace(fold=0)
 
 
-def detect_page_anchor_date(lines, fallback_date):
-    for ln in lines[:80]:
-        m = PAGE_DATE_RE.search(ln)
-        if m:
-            return datetime.strptime(m.group(1), "%b %d, %Y").date()
-    return fallback_date
-
-
-def to_dt(time_str, explicit_md, anchor_date):
+def to_dt(time_str, explicit_md, anchor_date, tz):
     t = datetime.strptime(time_str.strip(), "%I:%M %p").time()
     if explicit_md:
         # Parse against leap year 2000 so "Feb 29" never raises ValueError before resolving target year
         md = datetime.strptime(f"{explicit_md.strip()} 2000", "%b %d %Y")
         year = anchor_date.year + 1 if (md.month == 1 and anchor_date.month == 12) else anchor_date.year
         d = datetime(year, md.month, md.day).date()
-        return make_tz_dt(d, t)
-    return make_tz_dt(anchor_date, t)
+        return make_tz_dt(d, t, tz)
+    return make_tz_dt(anchor_date, t, tz)
 
 
 def load_page_lines(page, url, retries=2):
@@ -79,11 +71,8 @@ def load_page_lines(page, url, retries=2):
     return []
 
 
-def parse_page(page, name, base_url, target_date, good_labels, block_vela=False):
-    url = build_url(base_url, target_date)
+def parse_page(page, name, url, anchor_date, tz, good_labels, block_vela=False):
     raw_lines = load_page_lines(page, url)
-    anchor_date = detect_page_anchor_date(raw_lines, target_date)
-
     intervals = []
     seen = set()
 
@@ -108,16 +97,16 @@ def parse_page(page, name, base_url, target_date, good_labels, block_vela=False)
         if block_vela and any(v in vela_check_text for v in BAD_VELA):
             continue
 
-        start_dt = to_dt(start_str, None, anchor_date)
-        end_dt = to_dt(end_str, next_day_md, anchor_date)
+        start_dt = to_dt(start_str, None, anchor_date, tz)
+        end_dt = to_dt(end_str, next_day_md, anchor_date, tz)
 
         if next_day_md:
             # Post-midnight AM-to-AM windows share the explicit end date;
             # PM-to-AM windows start on anchor_date and end on end_dt's date.
             if start_dt.hour < 12:
-                start_dt = make_tz_dt(end_dt.date(), start_dt.time())
+                start_dt = make_tz_dt(end_dt.date(), start_dt.time(), tz)
         elif end_dt.timestamp() <= start_dt.timestamp():
-            end_dt = make_tz_dt(end_dt.date() + timedelta(days=1), end_dt.time())
+            end_dt = make_tz_dt(end_dt.date() + timedelta(days=1), end_dt.time(), tz)
 
         clean_label = label_source.split(" - ")[0].strip()
         key = (int(start_dt.timestamp()), int(end_dt.timestamp()), clean_label)
@@ -126,16 +115,16 @@ def parse_page(page, name, base_url, target_date, good_labels, block_vela=False)
             intervals.append((start_dt, end_dt, clean_label))
 
     if not intervals:
-        print(f"[{name}] 0 matched intervals (anchor={anchor_date}, url={url}). Sample lines:", flush=True)
+        print(f"[{name}] 0 matched intervals (anchor={anchor_date}, tz={tz.key}). Sample lines:", flush=True)
         for sample in raw_lines[:25]:
             print(f"  {sample}", flush=True)
 
     intervals.sort(key=lambda x: x[0].timestamp())
-    return anchor_date, intervals
+    return intervals
 
 
-def find_overlaps(chog_list, panch_list):
-    now = datetime.now(TZ)
+def find_overlaps(chog_list, panch_list, tz):
+    now = datetime.now(tz)
     now_ts = now.timestamp()
     max_ntfy_ts = (now + timedelta(hours=72)).timestamp()
     seen_windows = set()
@@ -180,20 +169,21 @@ def schedule_ntfy(alert_dt, start_dt, end_dt, label):
 
 
 def main():
-    today_date = datetime.now(TZ).date()
+    loc_tz = get_location_tz(GEONAME_ID)
+    anchor_date = datetime.now(loc_tz).date()
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            timezone_id="America/New_York",
+            timezone_id=loc_tz.key,
         )
         page = context.new_page()
-        chog_anchor, chog = parse_page(page, "choghadiya", BASE_URLS["choghadiya"], today_date, CHOGHADIYA_GOOD, block_vela=True)
-        panch_anchor, panch = parse_page(page, "panchaka", BASE_URLS["panchaka"], today_date, PANCHAKA_GOOD, block_vela=False)
+        chog = parse_page(page, "choghadiya", URLS["choghadiya"], anchor_date, loc_tz, CHOGHADIYA_GOOD, block_vela=True)
+        panch = parse_page(page, "panchaka", URLS["panchaka"], anchor_date, loc_tz, PANCHAKA_GOOD, block_vela=False)
         browser.close()
 
-    print(f"Page dates -> Choghadiya: {chog_anchor} | Panchaka: {panch_anchor}", flush=True)
+    print(f"Location {GEONAME_ID} ({loc_tz.key}) current date -> {anchor_date}", flush=True)
     print("=== CHOGHADIYA (GOOD) ===", flush=True)
     for s, e, lbl in chog:
         print(f"  {lbl}: {s.strftime('%b %d %I:%M %p')} -> {e.strftime('%b %d %I:%M %p')}", flush=True)
@@ -202,7 +192,7 @@ def main():
     for s, e, lbl in panch:
         print(f"  {lbl}: {s.strftime('%b %d %I:%M %p')} -> {e.strftime('%b %d %I:%M %p')}", flush=True)
 
-    combined = find_overlaps(chog, panch)
+    combined = find_overlaps(chog, panch, loc_tz)
     print("=== COMBINED OVERLAPS (UPCOMING) ===", flush=True)
     if not combined:
         print("  None remaining.", flush=True)
