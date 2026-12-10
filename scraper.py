@@ -272,4 +272,19 @@ def main():
     for s, e, lbl in panch:
         print(f"  {lbl}: {s.strftime('%b %d %I:%M %p')} -> {e.strftime('%b %d %I:%M %p')}", flush=True)
 
-    combined = find_over
+    combined = find_overlaps(chog, panch, loc_tz)
+    print("=== COMBINED OVERLAPS (UPCOMING) ===", flush=True)
+    if not combined:
+        print("  None remaining.", flush=True)
+        return
+
+    for alert_dt, s, e, lbl in combined:
+        schedule_ntfy(alert_dt, s, e, lbl)
+        print(
+            f"  QUEUED: {lbl} | {s.strftime('%b %d %I:%M %p')} -> {e.strftime('%b %d %I:%M %p')} (alert at {alert_dt.strftime('%I:%M %p')})",
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    main()
