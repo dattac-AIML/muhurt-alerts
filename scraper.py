@@ -2,7 +2,6 @@ import os
 import re
 import time
 from datetime import datetime, timedelta
-from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from zoneinfo import ZoneInfo
 import requests
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -47,16 +46,6 @@ def build_url(base_url, target_date, geoname_id=GEONAME_ID):
     clean_base = base_url.split("#", 1)[0]
     date_param = target_date.strftime("%d/%m/%Y")
     return f"{clean_base}?geoname-id={geoname_id}&date={date_param}"
-
-
-def ensure_geoname_in_url(url, geoname_id=GEONAME_ID):
-    parsed = urlparse(url)
-    params = parse_qs(parsed.query, keep_blank_values=True)
-    if "geoname-id" not in params:
-        params["geoname-id"] = [str(geoname_id)]
-        new_query = urlencode(params, doseq=True)
-        return urlunparse(parsed._replace(query=new_query))
-    return url
 
 
 def make_tz_dt(d, t, tz):
@@ -138,11 +127,6 @@ def select_date_in_ui(page, name, target_date, current_lines):
 
     page.wait_for_load_state("domcontentloaded", timeout=15000)
     page.wait_for_timeout(3500)
-
-    fixed_url = ensure_geoname_in_url(page.url, GEONAME_ID)
-    if fixed_url != page.url:
-        page.goto(fixed_url, wait_until="domcontentloaded", timeout=35000)
-        page.wait_for_timeout(4000)
 
     updated_lines = extract_lines_from_page(page)
     after_text = "\n".join(updated_lines[:80])
@@ -288,19 +272,4 @@ def main():
     for s, e, lbl in panch:
         print(f"  {lbl}: {s.strftime('%b %d %I:%M %p')} -> {e.strftime('%b %d %I:%M %p')}", flush=True)
 
-    combined = find_overlaps(chog, panch, loc_tz)
-    print("=== COMBINED OVERLAPS (UPCOMING) ===", flush=True)
-    if not combined:
-        print("  None remaining.", flush=True)
-        return
-
-    for alert_dt, s, e, lbl in combined:
-        schedule_ntfy(alert_dt, s, e, lbl)
-        print(
-            f"  QUEUED: {lbl} | {s.strftime('%b %d %I:%M %p')} -> {e.strftime('%b %d %I:%M %p')} (alert at {alert_dt.strftime('%I:%M %p')})",
-            flush=True,
-        )
-
-
-if __name__ == "__main__":
-    main()
+    combined = find_over
