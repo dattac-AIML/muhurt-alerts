@@ -4,6 +4,7 @@ import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import requests
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
 NTFY_TOPIC = os.environ["NTFY_TOPIC"]
@@ -92,34 +93,49 @@ def load_page_lines(page, url, retries=2):
     return []
 
 
-def select_date_in_ui(page, target_date, current_lines):
+def select_date_in_ui(page, name, target_date, current_lines):
     before_text = "\n".join(current_lines[:80])
     date_btn = page.locator("#dpDateButtonId")
     if date_btn.count() == 0:
+        print(f"[{name}] UI picker button #dpDateButtonId not found.", flush=True)
         return current_lines
 
     date_btn.first.click()
     page.wait_for_timeout(800)
 
-    day_select = page.locator("#gregorianDayId")
-    if day_select.count() > 0:
-        day_select.first.select_option(value=str(target_date.day))
-
-    month_select = page.locator("#gregorianMonthId")
-    if month_select.count() > 0:
-        month_select.first.select_option(value=str(target_date.month))
-
-    year_select = page.locator("#gregorianYearId")
-    if year_select.count() > 0:
-        year_select.first.select_option(value=str(target_date.year))
+    for sel_id, val in (
+        ("#gregorianDayId", str(target_date.day)),
+        ("#gregorianMonthId", str(target_date.month)),
+        ("#gregorianYearId", str(target_date.year)),
+    ):
+        loc = page.locator(sel_id)
+        if loc.count() > 0:
+            loc.first.select_option(value=val)
+        else:
+            print(f"[{name}] Missing selector {sel_id}", flush=True)
 
     go_btn = page.locator("input.dpSubmitButton.dpButton")
-    if go_btn.count() > 0:
-        go_btn.first.click()
-        page.wait_for_timeout(3500)
+    if go_btn.count() == 0:
+        print(f"[{name}] Submit button input.dpSubmitButton.dpButton not found.", flush=True)
+        return current_lines
+
+    try:
+        with page.expect_navigation(wait_until="domcontentloaded", timeout=12000):
+            go_btn.first.click()
+    except PlaywrightTimeoutError:
+        # In-place DOM update without full navigation
+        pass
+
+    page.wait_for_load_state("domcontentloaded", timeout=15000)
+    page.wait_for_timeout(3500)
 
     updated_lines = extract_lines_from_page(page)
     after_text = "\n".join(updated_lines[:80])
+    new_anchor = detect_page_anchor_date(updated_lines, target_date)
+    print(
+        f"[{name}] After UI date select -> url={page.url} | anchor={new_anchor} | changed={after_text != before_text}",
+        flush=True,
+    )
     return updated_lines if after_text != before_text else current_lines
 
 
@@ -129,7 +145,7 @@ def parse_page(page, name, base_url, target_date, tz, good_labels, block_vela=Fa
     anchor_date = detect_page_anchor_date(raw_lines, target_date)
 
     if anchor_date != target_date:
-        raw_lines = select_date_in_ui(page, target_date, raw_lines)
+        raw_lines = select_date_in_ui(page, name, target_date, raw_lines)
         anchor_date = detect_page_anchor_date(raw_lines, target_date)
 
     intervals = []
