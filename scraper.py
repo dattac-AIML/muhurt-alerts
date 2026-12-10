@@ -42,6 +42,11 @@ def get_location_tz(geoname_id):
     return GEONAME_TIMEZONES.get(str(geoname_id), DEFAULT_TZ)
 
 
+def get_target_date_for_geoname(geoname_id):
+    tz = get_location_tz(geoname_id)
+    return datetime.now(tz).date()
+
+
 def build_url(base_url, target_date, geoname_id=GEONAME_ID):
     clean_base = base_url.split("#", 1)[0]
     date_param = target_date.strftime("%d/%m/%Y")
@@ -93,7 +98,7 @@ def load_page_lines(page, url, retries=2):
     return []
 
 
-def select_date_in_ui(page, name, base_url, target_date, current_lines):
+def select_date_in_ui(page, name, target_date, current_lines):
     before_text = "\n".join(current_lines[:80])
     date_btn = page.locator("#dpDateButtonId")
     if date_btn.count() == 0:
@@ -129,25 +134,12 @@ def select_date_in_ui(page, name, base_url, target_date, current_lines):
     page.wait_for_timeout(3500)
 
     updated_lines = extract_lines_from_page(page)
-    new_anchor = detect_page_anchor_date(updated_lines, target_date)
-
-    # Re-apply geoname-id=5102727 with unencoded DD/MM/YYYY if location reset after Go
-    if f"geoname-id={GEONAME_ID}" not in page.url and new_anchor != target_date:
-        loc_url = build_url(base_url, target_date, GEONAME_ID)
-        page.goto(loc_url, wait_until="domcontentloaded", timeout=35000)
-        page.wait_for_timeout(4000)
-        updated_lines = extract_lines_from_page(page)
-        new_anchor = detect_page_anchor_date(updated_lines, target_date)
-
     after_text = "\n".join(updated_lines[:80])
+    new_anchor = detect_page_anchor_date(updated_lines, target_date)
     print(
         f"[{name}] After UI date select -> url={page.url} | anchor={new_anchor} | changed={after_text != before_text}",
         flush=True,
     )
-    if new_anchor != target_date:
-        print(f"[{name}] First 25 lines after UI select:", flush=True)
-        for sample in updated_lines[:25]:
-            print(f"  {sample}", flush=True)
     return updated_lines if after_text != before_text else current_lines
 
 
@@ -157,7 +149,7 @@ def parse_page(page, name, base_url, target_date, tz, good_labels, block_vela=Fa
     anchor_date = detect_page_anchor_date(raw_lines, target_date)
 
     if anchor_date != target_date:
-        raw_lines = select_date_in_ui(page, name, base_url, target_date, raw_lines)
+        raw_lines = select_date_in_ui(page, name, target_date, raw_lines)
         anchor_date = detect_page_anchor_date(raw_lines, target_date)
 
     intervals = []
@@ -259,7 +251,7 @@ def schedule_ntfy(alert_dt, start_dt, end_dt, label):
 
 def main():
     loc_tz = get_location_tz(GEONAME_ID)
-    target_date = datetime.now(loc_tz).date()
+    target_date = get_target_date_for_geoname(GEONAME_ID)
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
