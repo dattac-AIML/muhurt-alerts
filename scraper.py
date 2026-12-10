@@ -14,78 +14,90 @@ URLS = {
 }
 
 CHOGHADIYA_GOOD = ("Amrita", "Shubha", "Labha")
-PANCHAKA_GOOD = ("Good Muhurta", "Shubha")
-BAD_OVERLAPS = ("Vaar Vela", "Kaal Vela", "Kaal Ratri")
+PANCHAKA_GOOD = ("Good Muhurta",)
+BAD_VELA = ("Vaar Vela", "Kaal Vela", "Kaal Ratri")
+
+TIME_RANGE_RE = re.compile(
+    r"(\d{1,2}:\d{2}\s?[AP]M)\s+to\s+(\d{1,2}:\d{2}\s?[AP]M)(?:,\s+([A-Z][a-z]{2}\s+\d{1,2}))?"
+)
 
 
-def extract_intervals(page_text, good_labels):
+def parse_row_date(time_str, explicit_month_day, base_date):
+    t = datetime.strptime(time_str, "%I:%M %p").time()
+    if explicit_month_day:
+        parsed = datetime.strptime(f"{explicit_month_day} {base_date.year}", "%b %d %Y").date()
+        # Handle Dec 31 -> Jan 1 year rollover
+        if parsed < base_date - timedelta(days=180):
+            parsed = parsed.replace(year=base_date.year + 1)
+        return datetime.combine(parsed, t, tzinfo=TZ)
+    return datetime.combine(base_date, t, tzinfo=TZ)
+
+
+def scrape_table_rows(page, url, good_labels, block_vela=False):
     now = datetime.now(TZ)
     base_date = now.date()
-    intervals = []
-    past_midnight = False
-    prev_minutes = -1
+    page.goto(url, wait_until="domcontentloaded", timeout=30000)
+    page.wait_for_selector("table tr", timeout=15000)
 
-    clean_text = re.sub(r"\s+", " ", page_text)
-    pattern = re.compile(
-        r"(Amrita - Best|Shubha - Good|Labha - Gain|Chara - Neutral|Roga - Evil|Udvega - Bad|Kala - Loss|"
-        r"Good Muhurta|Mrityu Panchaka|Agni Panchaka|Raja Panchaka|Chora Panchaka|Roga Panchaka)"
-        r"(?:\s*-\s*|\s+)"
-        r"(\d{1,2}:\d{2}\s?[AP]M)\s+to\s+(\d{1,2}:\d{2}\s?[AP]M)(?:,\s+([A-Z][a-z]{2}\s+\d{1,2}))?"
-        r"(?:\s+(Vaar Vela|Kaal Vela|Kaal Ratri))?"
+    # Extract each table row as clean text from the DOM
+    rows = page.eval_on_selector_all(
+        "table tr",
+        "els => els.map(e => e.innerText.replace(/\\s+/g, ' ').trim())"
     )
 
-    for m in pattern.finditer(clean_text):
-        label, start_str, end_str, next_day_marker, vela = m.groups()
-        if not any(g in label for g in good_labels):
+    intervals = []
+    seen = set()
+    for row in rows:
+        m = TIME_RANGE_RE.search(row)
+        if not m:
             continue
-        if vela in BAD_OVERLAPS:
+        if not any(g in row for g in good_labels):
+            continue
+        if block_vela and any(v in row for v in BAD_VELA):
             continue
 
-        start_t = datetime.strptime(start_str, "%I:%M %p").time()
-        end_t = datetime.strptime(end_str, "%I:%M %p").time()
-        start_mins = start_t.hour * 60 + start_t.minute
+        start_str, end_str, next_day_str = m.groups()
+        start_dt = parse_row_date(start_str, None, base_date)
+        end_dt = parse_row_date(end_str, next_day_str, base_date)
 
-        if next_day_marker or (prev_minutes > 18 * 60 and start_mins < 6 * 60):
-            past_midnight = True
-        prev_minutes = start_mins
+        # If start_dt is after midnight (e.g. 12:15 AM to 01:42 AM, Dec 11), shift start_dt to end_dt's date
+        if end_dt <= start_dt:
+            if next_day_str:
+                start_dt = datetime.combine(end_dt.date(), start_dt.time(), tzinfo=TZ)
+            else:
+                end_dt += timedelta(days=1)
 
-        start_date = base_date + timedelta(days=1) if past_midnight else base_date
-        end_date = start_date + timedelta(days=1) if (end_t.hour * 60 + end_t.minute) < start_mins else start_date
+        label = row.split(start_str)[0].strip(" -•|")
+        key = (start_dt, end_dt, label)
+        if key not in seen:
+            seen.add(key)
+            intervals.append((start_dt, end_dt, label))
 
-        start_dt = datetime.combine(start_date, start_t, tzinfo=TZ)
-        end_dt = datetime.combine(end_date, end_t, tzinfo=TZ)
-        intervals.append((start_dt, end_dt, label.split(" - ")[0]))
-
+    intervals.sort(key=lambda x: x[0])
     return intervals
 
 
 def find_overlaps(chog_list, panch_list):
     now = datetime.now(TZ)
-    seen = set()
     overlaps = []
-
-    for c_start, c_end, c_name in chog_list:
+    for c_start, c_end, c_label in chog_list:
         for p_start, p_end, _ in panch_list:
-            overlap_start = max(c_start, p_start)
-            overlap_end = min(c_end, p_end)
-            if overlap_start < overlap_end and overlap_end > now:
-                alert_dt = overlap_start if overlap_start > now else now
-                key = (alert_dt, overlap_end, c_name)
-                if key not in seen:
-                    seen.add(key)
-                    overlaps.append((alert_dt, overlap_start, overlap_end, c_name))
-
+            start = max(c_start, p_start)
+            end = min(c_end, p_end)
+            if start < end and end > now:
+                alert_at = start if start > now else now + timedelta(seconds=10)
+                overlaps.append((alert_at, start, end, c_label))
     overlaps.sort(key=lambda x: x[1])
     return overlaps
 
 
-def schedule_ntfy(alert_dt, start_dt, end_dt, chog_name):
-    time_range = f"{start_dt.strftime('%I:%M %p')} to {end_dt.strftime('%I:%M %p')}"
+def schedule_ntfy(alert_dt, start_dt, end_dt, label):
+    window_str = f"{start_dt.strftime('%I:%M %p')} to {end_dt.strftime('%I:%M %p')}"
     resp = requests.post(
         f"https://ntfy.sh/{NTFY_TOPIC}",
-        data=f"Both {chog_name} Choghadiya and Panchaka Rahita are active ({time_range}) in Plainsboro, NJ.".encode("utf-8"),
+        data=f"{label} + Panchaka Rahita active ({window_str}) in Plainsboro, NJ.".encode("utf-8"),
         headers={
-            "Title": f"Combined Good Muhurat: {chog_name}",
+            "Title": f"Combined Good Muhurat: {label}",
             "At": str(int(alert_dt.timestamp())),
             "Priority": "high",
             "Tags": "sparkles,clock"
@@ -104,29 +116,27 @@ def main():
         )
         page = context.new_page()
 
-        page.goto(URLS["choghadiya"], wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_timeout(3000)
-        chog_intervals = extract_intervals(page.inner_text("body"), CHOGHADIYA_GOOD)
-
-        page.goto(URLS["panchaka"], wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_timeout(3000)
-        panch_intervals = extract_intervals(page.inner_text("body"), PANCHAKA_GOOD)
-
+        chog = scrape_table_rows(page, URLS["choghadiya"], CHOGHADIYA_GOOD, block_vela=True)
+        panch = scrape_table_rows(page, URLS["panchaka"], PANCHAKA_GOOD, block_vela=False)
         browser.close()
 
-    print(f"Found {len(chog_intervals)} good Choghadiya windows and {len(panch_intervals)} good Panchaka Rahita windows.", flush=True)
+    print("=== CHOGHADIYA (GOOD) ===", flush=True)
+    for s, e, lbl in chog:
+        print(f"  {lbl}: {s.strftime('%b %d %I:%M %p')} -> {e.strftime('%b %d %I:%M %p')}", flush=True)
 
-    combined = find_overlaps(chog_intervals, panch_intervals)
+    print("=== PANCHAKA RAHITA (GOOD) ===", flush=True)
+    for s, e, lbl in panch:
+        print(f"  {lbl}: {s.strftime('%b %d %I:%M %p')} -> {e.strftime('%b %d %I:%M %p')}", flush=True)
+
+    combined = find_overlaps(chog, panch)
+    print("=== COMBINED OVERLAPS (UPCOMING) ===", flush=True)
     if not combined:
-        print("No remaining overlapping windows today.", flush=True)
+        print("  None remaining today.", flush=True)
         return
 
-    for alert_dt, start_dt, end_dt, chog_name in combined:
-        schedule_ntfy(alert_dt, start_dt, end_dt, chog_name)
-        print(
-            f"Scheduled overlap: {chog_name} | {start_dt.strftime('%b %d %I:%M %p')} - {end_dt.strftime('%b %d %I:%M %p')} (alert at {alert_dt.strftime('%I:%M %p')})",
-            flush=True
-        )
+    for alert_dt, s, e, lbl in combined:
+        schedule_ntfy(alert_dt, s, e, lbl)
+        print(f"  QUEUED: {lbl} | {s.strftime('%b %d %I:%M %p')} -> {e.strftime('%b %d %I:%M %p')} (alert at {alert_dt.strftime('%I:%M %p')})", flush=True)
 
 
 if __name__ == "__main__":
