@@ -1,6 +1,6 @@
 import os
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import requests
 from playwright.sync_api import sync_playwright
@@ -9,54 +9,69 @@ NTFY_TOPIC = os.environ["NTFY_TOPIC"]
 TZ = ZoneInfo("America/New_York")
 
 URLS = {
-    "Choghadiya": "https://www.drikpanchang.com/muhurat/choghadiya.html?geoname-id=5102727",
-    "Panchak Rahita": "https://www.drikpanchang.com/muhurat/panchaka-rahita.html?geoname-id=5102727",
+    "choghadiya": "https://www.drikpanchang.com/muhurat/choghadiya.html?geoname-id=5102727",
+    "panchaka": "https://www.drikpanchang.com/muhurat/panchaka-rahita-muhurat.html?geoname-id=5102727",
 }
 
-# Auspicious labels shown on Drik Panchang (filters out Kaal/Vaar Vela overlaps)
-GOOD_KEYWORDS = ("Amrita", "Amrit", "Shubha", "Shubh", "Labha", "Labh", "Good Muhurat", "Panchaka Rahita")
+CHOGHADIYA_GOOD = ("Amrita", "Shubha", "Labha")
+PANCHAKA_GOOD = ("Shubha - Good",)
 BAD_OVERLAPS = ("Vaar Vela", "Kaal Vela", "Kaal Ratri")
 
-def parse_windows(page_text, category):
+def extract_intervals(page_text, good_labels):
     now = datetime.now(TZ)
-    today_str = now.strftime("%Y-%m-%d")
-    windows = []
+    today_date = now.date()
+    intervals = []
+    seen_midnight_rollover = False
 
-    for line in page_text.splitlines():
-        line = line.strip()
-        # Check if line has a good label, a time range, and no inauspicious vela overlap
-        if not any(k in line for k in GOOD_KEYWORDS):
+    # Flatten whitespace so multi-line table cells parse cleanly
+    clean_text = re.sub(r"\s+", " ", page_text)
+    pattern = re.compile(
+        r"(Amrita - Best|Shubha - Good|Labha - Gain|Chara - Neutral|Roga - Evil|Udvega - Bad|Kala - Loss|Mrityu - Danger|Agni - Risk|Raja - Bad|Chora - Evil|Roga - Disease)"
+        r"\s+(\d{1,2}:\d{2}\s?[AP]M)\s+to\s+(\d{1,2}:\d{2}\s?[AP]M)(?:,\s+([A-Z][a-z]{2}\s+\d{1,2}))?"
+        r"(?:\s+(Vaar Vela|Kaal Vela|Kaal Ratri))?"
+    )
+
+    for m in pattern.finditer(clean_text):
+        label, start_str, end_str, next_day_marker, vela = m.groups()
+        if not any(g in label for g in good_labels):
             continue
-        if any(b in line for b in BAD_OVERLAPS):
+        if vela in BAD_OVERLAPS:
             continue
 
-        match = re.search(r"(\d{1,2}:\d{2}\s?[AP]M)\s+to\s+(\d{1,2}:\d{2}\s?[AP]M)", line)
-        if not match:
-            continue
+        start_t = datetime.strptime(start_str, "%I:%M %p").time()
+        end_t = datetime.strptime(end_str, "%I:%M %p").time()
 
-        start_str, end_str = match.group(1), match.group(2)
-        # Skip next-day early morning rows (marked with next day's date on Drik Panchang)
-        if re.search(r",\s+[A-Z][a-z]{2}\s+\d{1,2}", line):
-            continue
+        # Handle post-midnight windows belonging to the Hindu panchanga day
+        start_date = today_date + timedelta(days=1) if (seen_midnight_rollover or start_t.hour < 5) else today_date
+        if next_day_marker or end_t < start_t:
+            seen_midnight_rollover = True
+        end_date = today_date + timedelta(days=1) if (seen_midnight_rollover or end_t < start_t) else start_date
 
-        start_dt = datetime.strptime(f"{today_str} {start_str}", "%Y-%m-%d %I:%M %p").replace(tzinfo=TZ)
-        
-        # Only schedule windows that haven't passed yet
-        if start_dt > now:
-            label = line.split(start_str)[0].strip(" -•*")
-            windows.append((start_dt, f"[{category}] {label}", f"{start_str} to {end_str}"))
+        start_dt = datetime.combine(start_date, start_t, tzinfo=TZ)
+        end_dt = datetime.combine(end_date, end_t, tzinfo=TZ)
+        intervals.append((start_dt, end_dt, label.split(" - ")[0]))
 
-    return windows
+    return intervals
 
-def schedule_ntfy(start_dt, title, time_range):
-    # ntfy accepts Unix timestamps in the 'At' header for exact scheduled delivery
-    unix_ts = str(int(start_dt.timestamp()))
+def find_overlaps(chog_list, panch_list):
+    now = datetime.now(TZ)
+    overlaps = []
+    for c_start, c_end, c_name in chog_list:
+        for p_start, p_end, _ in panch_list:
+            overlap_start = max(c_start, p_start)
+            overlap_end = min(c_end, p_end)
+            if overlap_start < overlap_end and overlap_start > now:
+                overlaps.append((overlap_start, overlap_end, c_name))
+    return overlaps
+
+def schedule_ntfy(start_dt, end_dt, chog_name):
+    time_range = f"{start_dt.strftime('%I:%M %p')} to {end_dt.strftime('%I:%M %p')}"
     resp = requests.post(
         f"https://ntfy.sh/{NTFY_TOPIC}",
-        data=f"Good window starting now ({time_range}) in Plainsboro, NJ.".encode("utf-8"),
+        data=f"Both {chog_name} Choghadiya and Panchaka Rahita are active ({time_range}) in Plainsboro, NJ.".encode("utf-8"),
         headers={
-            "Title": title,
-            "At": unix_ts,
+            "Title": f"Combined Good Muhurat: {chog_name}",
+            "At": str(int(start_dt.timestamp())),
             "Priority": "high",
             "Tags": "sparkles,clock"
         },
@@ -65,7 +80,6 @@ def schedule_ntfy(start_dt, title, time_range):
     resp.raise_for_status()
 
 def main():
-    all_windows = []
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(
@@ -74,17 +88,8 @@ def main():
         )
         page = context.new_page()
 
-        for category, url in URLS.items():
-            page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            page.wait_for_timeout(3000)  # Let JS tables finish rendering
-            body_text = page.inner_text("body")
-            all_windows.extend(parse_windows(body_text, category))
+        page.goto(URLS["choghadiya"], wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_timeout(3000)
+        chog_intervals = extract_intervals(page.inner_text("body"), CHOGHADIYA_GOOD)
 
-        browser.close()
-
-    for start_dt, title, time_range in all_windows:
-        schedule_ntfy(start_dt, title, time_range)
-        print(f"Scheduled: {title} at {start_dt.strftime('%I:%M %p')}")
-
-if __name__ == "__main__":
-    main()
+        page.goto(URLS["panchaka"], wait_until="domcontentloaded
