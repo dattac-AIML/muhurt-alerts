@@ -67,36 +67,33 @@ def parse_page(page, name, url, good_labels, block_vela=False):
         if not m:
             continue
 
-        prev_line = raw_lines[i - 1] if i > 0 and not TIME_RANGE_RE.search(raw_lines[i - 1]) else ""
-        next_line = raw_lines[i + 1] if i + 1 < len(raw_lines) and not TIME_RANGE_RE.search(raw_lines[i + 1]) else ""
-        row_text = f"{prev_line} {line} {next_line}".strip()
-
-        if not any(g in row_text for g in good_labels):
-            continue
-        if block_vela and any(v in row_text for v in BAD_VELA):
-            continue
-
         start_str, end_str, next_day_md = m.groups()
-        if not next_day_md:
-            md_match = re.search(r",\s*([A-Z][a-z]{2}\s+\d{1,2})", row_text)
-            if md_match:
-                next_day_md = md_match.group(1)
+        prefix = line[: m.start()].strip(" -•|:")
+        prev_line = raw_lines[i - 1] if i > 0 and not TIME_RANGE_RE.search(raw_lines[i - 1]) else ""
+        label_source = prefix if prefix else prev_line
+        vela_tail = line[m.end() :].strip()
+
+        if not any(g in label_source for g in good_labels):
+            continue
+        if block_vela and any(v in vela_tail for v in BAD_VELA):
+            continue
 
         start_dt = to_dt(start_str, None, base_date)
         end_dt = to_dt(end_str, next_day_md, base_date)
 
-        # Compare UTC timestamps so DST spring-forward/fall-back transitions never invert order
-        if end_dt.timestamp() <= start_dt.timestamp():
-            if next_day_md:
+        if next_day_md:
+            # Post-midnight AM-to-AM windows (e.g., 12:32 AM to 02:48 AM, Dec 11) share the explicit end date;
+            # PM-to-AM windows (e.g., 10:15 PM to 12:32 AM, Dec 11) start on base_date and end on end_dt's date.
+            if start_dt.hour < 12:
                 start_dt = make_tz_dt(end_dt.date(), start_dt.time())
-            else:
-                end_dt = make_tz_dt(end_dt.date() + timedelta(days=1), end_dt.time())
+        elif end_dt.timestamp() <= start_dt.timestamp():
+            end_dt = make_tz_dt(end_dt.date() + timedelta(days=1), end_dt.time())
 
-        label = (prev_line or line.split(start_str)[0]).strip(" -•|:")
-        key = (int(start_dt.timestamp()), int(end_dt.timestamp()), label)
+        clean_label = label_source.split(" - ")[0].strip()
+        key = (int(start_dt.timestamp()), int(end_dt.timestamp()), clean_label)
         if key not in seen:
             seen.add(key)
-            intervals.append((start_dt, end_dt, label))
+            intervals.append((start_dt, end_dt, clean_label))
 
     if not intervals:
         print(f"[{name}] 0 matched intervals. Sample lines:", flush=True)
@@ -108,7 +105,9 @@ def parse_page(page, name, url, good_labels, block_vela=False):
 
 
 def find_overlaps(chog_list, panch_list):
-    now_ts = datetime.now(TZ).timestamp()
+    now = datetime.now(TZ)
+    now_ts = now.timestamp()
+    max_ntfy_ts = (now + timedelta(hours=72)).timestamp()
     seen_windows = set()
     overlaps = []
 
@@ -118,7 +117,9 @@ def find_overlaps(chog_list, panch_list):
             end = c_end if c_end.timestamp() <= p_end.timestamp() else p_end
 
             if start.timestamp() < end.timestamp() and end.timestamp() > now_ts:
-                alert_at = start if start.timestamp() > now_ts else datetime.now(TZ) + timedelta(seconds=10)
+                if start.timestamp() > max_ntfy_ts:
+                    continue
+                alert_at = start if start.timestamp() > now_ts else now + timedelta(seconds=10)
                 win_key = (int(start.timestamp()), int(end.timestamp()))
                 if win_key not in seen_windows:
                     seen_windows.add(win_key)
@@ -130,18 +131,22 @@ def find_overlaps(chog_list, panch_list):
 
 def schedule_ntfy(alert_dt, start_dt, end_dt, label):
     window_str = f"{start_dt.strftime('%I:%M %p')} to {end_dt.strftime('%I:%M %p')}"
+    safe_label = re.sub(r"[^A-Za-z0-9 _-]", "", label).strip() or "Good Muhurat"
+    payload = f"{safe_label} + Panchaka Rahita active ({window_str}) in Plainsboro, NJ.".encode("utf-8")
+    headers = {
+        "Title": f"Combined Good Muhurat: {safe_label}",
+        "At": str(int(alert_dt.timestamp())),
+        "Priority": "high",
+        "Tags": "sparkles,clock",
+    }
     resp = requests.post(
-        f"https://ntfy.sh/{NTFY_TOPIC}",
-        data=f"{label} + Panchaka Rahita active ({window_str}) in Plainsboro, NJ.".encode("utf-8"),
-        headers={
-            "Title": f"Combined Good Muhurat: {label}",
-            "At": str(int(alert_dt.timestamp())),
-            "Priority": "high",
-            "Tags": "sparkles,clock",
-        },
+        f"https://ntfy.sh/{NTFY_TOPIC.strip()}",
+        data=payload,
+        headers=headers,
         timeout=15,
     )
-    resp.raise_for_status()
+    if not resp.ok:
+        raise RuntimeError(f"ntfy.sh HTTP {resp.status_code}: {resp.text}")
 
 
 def main():
