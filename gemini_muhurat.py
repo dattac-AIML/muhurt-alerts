@@ -1,6 +1,5 @@
 import json
 import os
-import time as pytime
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -19,8 +18,16 @@ TOMORROW_STR = (TODAY + timedelta(days=1)).strftime("%Y-%m-%d")
 CHOGHADIYA_URL = "https://www.drikpanchang.com/muhurat/choghadiya.html?geoname-id=5102922"
 PANCHAKA_URL = "https://www.drikpanchang.com/muhurat/panchaka-rahita-muhurat.html?geoname-id=5102922"
 
-# Free-tier capable models ordered from primary to fallback
-MODELS = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
+# Free-tier hierarchy starting with gemini-3.8-flash (1 attempt per model; SDK handles transient retries)
+FREE_TIER_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
+
+AUSPICIOUS_CHOGHADIYA = {"char", "chala", "labha", "amrita", "shubha"}
+BAD_TAGS = ("vaar vela", "kaal vela", "kaal ratri", "udvega", "roga", "kala")
 
 
 def fetch_rendered_text(url: str) -> str:
@@ -31,7 +38,7 @@ def fetch_rendered_text(url: str) -> str:
         page.wait_for_timeout(3000)
         text = page.inner_text("body")
         browser.close()
-    return text[:18000]
+    return text[:22000]
 
 
 def clip_to_clock_day(
@@ -52,6 +59,30 @@ def clip_to_clock_day(
     return clipped_start, clipped_end
 
 
+def call_free_tier_hierarchy(client: genai.Client, prompt: str) -> str:
+    last_error = None
+
+    for model_name in FREE_TIER_MODELS:
+        try:
+            print(f"Trying free-tier model: {model_name}")
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    thinking_config=types.ThinkingConfig(thinking_level="LOW"),
+                ),
+            )
+            if response and response.text:
+                print(f"Succeeded with: {model_name}")
+                return response.text.strip()
+        except Exception as exc:
+            last_error = exc
+            print(f"Model {model_name} failed: {exc}")
+
+    raise RuntimeError(f"All free-tier models failed. Last error: {last_error}")
+
+
 def extract_pure_windows(choghadiya_text: str, panchaka_text: str) -> list[dict]:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
@@ -61,18 +92,18 @@ def extract_pure_windows(choghadiya_text: str, panchaka_text: str) -> list[dict]
 
     prompt = f"""
 Today is {TODAY_STR} (and overnight after midnight is {TOMORROW_STR}) in Plainsboro, NJ (America/New_York).
-Using ONLY the two Drik Panchang page texts below, find ONLY pure auspicious overlapping windows.
+Extract the raw schedule rows from the two Drik Panchang page texts below into JSON. Do NOT compute overlaps yourself—just extract each table accurately.
 
-STRICT RULES:
-1. Auspicious Choghadiya: Keep ONLY Char, Labha, Amrita, and Shubha.
-2. Choghadiya Exclusions: Exclude Udvega, Roga, Kala, AND exclude any window flagged as Vaar Vela, Kaal Vela, or Kaal Ratri.
-3. Panchaka Rahita: Keep ONLY intervals labeled "Good Muhurta". Exclude Mrityu, Agni, Raja, Chora, and Roga Panchaka.
-4. Overlap: Return ONLY the exact minute-by-minute intersections where a valid Auspicious Choghadiya overlaps with a Panchaka Rahita Good Muhurta.
-5. Output ONLY valid JSON as a list of objects with keys:
-   - "start": "YYYY-MM-DD HH:MM" (24-hour local America/New_York time)
-   - "end": "YYYY-MM-DD HH:MM" (24-hour local America/New_York time)
-   - "label": short description like "Shubha + Good Muhurta"
-If there are no pure overlapping windows, return [].
+Return a JSON object with two arrays:
+1. "choghadiya": every Day and Night Choghadiya row for {TODAY_STR} (including rows ending early morning on {TOMORROW_STR}), each with:
+   - "name": e.g. "Char", "Labha", "Amrita", "Shubha", "Udvega", "Roga", "Kala"
+   - "start": "YYYY-MM-DD HH:MM" (24-hour local time)
+   - "end": "YYYY-MM-DD HH:MM" (24-hour local time)
+   - "tag": any warning tag shown next to it such as "Vaar Vela", "Kaal Vela", "Kaal Ratri", or ""
+2. "panchaka_rahita": every Panchaka Rahita row for {TODAY_STR} (including rows ending early morning on {TOMORROW_STR}), each with:
+   - "category": exact label such as "Good Muhurta", "Mrityu Panchaka", "Agni Panchaka", "Raja Panchaka", "Chora Panchaka", "Roga Panchaka"
+   - "start": "YYYY-MM-DD HH:MM" (24-hour local time)
+   - "end": "YYYY-MM-DD HH:MM" (24-hour local time)
 
 --- CHOGHADIYA PAGE ---
 {choghadiya_text}
@@ -81,51 +112,57 @@ If there are no pure overlapping windows, return [].
 {panchaka_text}
 """
 
-    response = None
-    last_err = None
+    raw_json = call_free_tier_hierarchy(client, prompt)
+    parsed = json.loads(raw_json)
 
-    for model_name in MODELS:
-        for attempt in range(2):
-            try:
-                print(f"Calling {model_name} (attempt {attempt + 1}/2)...")
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        thinking_config=types.ThinkingConfig(thinking_level="LOW"),
-                    ),
+    # 1. Keep ONLY pure auspicious Choghadiya windows clipped to [12:00 AM, 12:00 AM)
+    valid_chog = []
+    for row in parsed.get("choghadiya", []):
+        name = row.get("name", "").strip()
+        tag = row.get("tag", "").strip()
+        combined = f"{name} {tag}".lower()
+
+        if name.lower() not in AUSPICIOUS_CHOGHADIYA:
+            continue
+        if any(bad in combined for bad in BAD_TAGS):
+            continue
+
+        s_dt = datetime.strptime(row["start"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+        e_dt = datetime.strptime(row["end"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+        clipped = clip_to_clock_day(s_dt, e_dt, TODAY)
+        if clipped and (clipped[1] - clipped[0]) <= timedelta(hours=3):
+            valid_chog.append((clipped[0], clipped[1], name))
+
+    # 2. Keep ONLY "Good Muhurta" (Panchaka Rahita) windows clipped to [12:00 AM, 12:00 AM)
+    valid_panchaka = []
+    for row in parsed.get("panchaka_rahita", []):
+        cat = row.get("category", "").strip().lower()
+        if "good muhurta" not in cat or "panchaka" in cat:
+            continue
+
+        s_dt = datetime.strptime(row["start"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+        e_dt = datetime.strptime(row["end"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+        clipped = clip_to_clock_day(s_dt, e_dt, TODAY)
+        if clipped and (clipped[1] - clipped[0]) <= timedelta(hours=4):
+            valid_panchaka.append((clipped[0], clipped[1]))
+
+    # 3. Deterministic exact minute-by-minute intersection in Python
+    pure_windows = []
+    for c_start, c_end, c_name in valid_chog:
+        for p_start, p_end in valid_panchaka:
+            ov_start = max(c_start, p_start)
+            ov_end = min(c_end, p_end)
+            if ov_start < ov_end:
+                pure_windows.append(
+                    {
+                        "start": ov_start,
+                        "end": ov_end,
+                        "label": f"{c_name} + Good Muhurta",
+                    }
                 )
-                break
-            except Exception as exc:
-                last_err = exc
-                print(f"{model_name} attempt {attempt + 1} failed: {exc}")
-                if attempt == 0:
-                    pytime.sleep(3)
-        if response is not None:
-            break
 
-    if response is None or not response.text:
-        raise RuntimeError(f"All Gemini models failed: {last_err}")
-
-    raw_items = json.loads(response.text.strip())
-    clean_windows = []
-
-    for item in raw_items:
-        start_dt = datetime.strptime(item["start"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
-        end_dt = datetime.strptime(item["end"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
-        clipped = clip_to_clock_day(start_dt, end_dt, TODAY)
-        if clipped:
-            clean_windows.append(
-                {
-                    "start": clipped[0],
-                    "end": clipped[1],
-                    "label": item.get("label", "Pure Good Muhurat"),
-                }
-            )
-
-    clean_windows.sort(key=lambda w: w["start"])
-    return clean_windows
+    pure_windows.sort(key=lambda w: w["start"])
+    return pure_windows
 
 
 def send_ntfy(topic: str, title: str, message: str, deliver_at: datetime | None = None):
@@ -157,7 +194,7 @@ def main():
         windows = extract_pure_windows(choghadiya_text, panchaka_text)
     except Exception as exc:
         notice = (
-            f"Muhurat Gemini check failed for {TODAY_STR} (likely temporary 503 load). "
+            f"Muhurat Gemini check failed for {TODAY_STR}. "
             f"Re-run daily.yml manually from GitHub Actions if needed."
         )
         print(f"ERROR: {exc}")
