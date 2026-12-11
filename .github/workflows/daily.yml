@@ -1,28 +1,30 @@
-name: Daily Plainsboro Muhurat Alerts
+name: Daily Pure Muhurat Alerts
 
 on:
   schedule:
-    # Runs every day at 10:00 UTC (5:00 AM EST / 6:00 AM EDT)
-    - cron: '0 10 * * *'
-  workflow_dispatch: # Allows you to click "Run workflow" manually to test anytime
+    - cron: "0 11 * * *" # 6:00 AM EST (11:00 UTC)
+  workflow_dispatch:
 
 jobs:
-  scrape-and-schedule:
+  run-muhurat:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
-      - name: Install dependencies
-        run: |
-          pip install requests playwright
-          playwright install chromium --with-deps
+      - name: Install Python dependencies
+        run: pip install google-genai playwright requests
 
-      - name: Run scraper & schedule alerts
+      - name: Install Playwright Chromium
+        run: playwright install --with-deps chromium
+
+      - name: Run Muhurat alert pipeline
         env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-        run: python scraper.py
+        run: python gemini_muhurat.py
