@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -18,6 +19,7 @@ TOMORROW_STR = (TODAY + timedelta(days=1)).strftime("%Y-%m-%d")
 CHOGHADIYA_URL = "https://www.drikpanchang.com/muhurat/choghadiya.html?geoname-id=5102729"
 PANCHAKA_URL = "https://www.drikpanchang.com/muhurat/panchaka-rahita-muhurat.html?geoname-id=5102729"
 
+# Free-tier hierarchy starting with gemini-3.8-flash (1 attempt per model; SDK handles transient retries)
 FREE_TIER_MODELS = [
     "gemini-3.8-flash",
     "gemini-3.6-flash",
@@ -25,31 +27,91 @@ FREE_TIER_MODELS = [
     "gemini-3.1-flash-lite",
 ]
 
-FORBIDDEN_WORDS = (
-    "excluded",
-    "vaar vela",
-    "kaal vela",
-    "kaal ratri",
+# Matches "Shubha - Good", "Amrita - Good", "Labha - Gain", "Char - Neutral" (with - or –)
+GOOD_CHOG_PATTERN = re.compile(
+    r"\b(shubha|amrita|labha|char|chala)\s*[-–]\s*(good|gain|neutral|movable)\b",
+    re.IGNORECASE,
+)
+
+BAD_ROW_TERMS = (
     "udvega",
     "roga",
     "kala",
+    "bad",
+    "evil",
+    "loss",
+    "vaar vela",
+    "kaal vela",
+    "kaal ratri",
+)
+
+FORBIDDEN_PANCHAKA_TERMS = (
     "panchaka",
     "mrityu",
     "agni",
     "raja",
     "chora",
+    "roga",
 )
 
 
-def fetch_rendered_text(url: str) -> str:
+def normalize_text(text: str) -> str:
+    return " ".join(text.replace("–", "-").lower().split())
+
+
+def is_clean_choghadiya_row(row_text: str) -> bool:
+    norm = normalize_text(row_text)
+    if any(bad in norm for bad in BAD_ROW_TERMS):
+        return False
+    return bool(GOOD_CHOG_PATTERN.search(norm))
+
+
+def is_clean_good_muhurta_row(row_text: str) -> bool:
+    norm = normalize_text(row_text)
+    if "good muhurta" not in norm:
+        return False
+    if any(bad in norm for bad in FORBIDDEN_PANCHAKA_TERMS):
+        return False
+    return True
+
+
+def fetch_structured_schedule(url: str) -> str:
+    """Extract self-contained schedule rows/cards from Drik Panchang."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
         page.wait_for_timeout(3000)
-        text = page.inner_text("body")
+
+        rows = page.evaluate(
+            """
+            () => {
+                const items = [];
+                const selectors = [
+                    'tr',
+                    '.dpMuhurtaRow',
+                    '.dpTableRow',
+                    '[class*="Muhurta"]',
+                    '[class*="Choghadiya"]',
+                    '[class*="Panchaka"]'
+                ];
+                document.querySelectorAll(selectors.join(',')).forEach(el => {
+                    const txt = el.innerText.replace(/\\s+/g, ' ').trim();
+                    if (txt && /\\d{1,2}:\\d{2}\\s*(AM|PM)/i.test(txt) && txt.length < 260) {
+                        items.push(txt);
+                    }
+                });
+                return [...new Set(items)];
+            }
+            """
+        )
+
+        fallback_body = page.inner_text("body") if not rows else ""
         browser.close()
-    return text[:22000]
+
+    if rows:
+        return "\n".join(rows)[:22000]
+    return fallback_body[:22000]
 
 
 def clip_to_clock_day(
@@ -102,55 +164,101 @@ def extract_pure_windows(choghadiya_text: str, panchaka_text: str) -> list[dict]
     client = genai.Client(api_key=api_key)
 
     prompt = f"""
-Today is {TODAY_STR} (and overnight after midnight is {TOMORROW_STR}) in Plainsboro, NJ (America/New_York).
-Using ONLY the two Drik Panchang page texts below, find ONLY pure auspicious overlapping windows.
+Today is {TODAY_STR} (overnight after midnight is {TOMORROW_STR}) in Plainsboro, NJ (America/New_York).
+Below are extracted schedule lines from Drik Panchang for Choghadiya and Panchaka Rahita.
+Each line represents a schedule row or card. Do NOT compute overlaps yourself—extract the rows accurately.
 
-STRICT RULES (DO NOT VIOLATE ANY):
-1. Auspicious Choghadiya ONLY: Consider ONLY Char (Chala), Labha, Amrita, and Shubha. Completely ignore Udvega, Roga, and Kala.
-2. CRITICAL EXCLUSION — Vaar Vela, Kaal Vela, Kaal Ratri:
-   - In Drik Panchang text, "Vaar Vela", "Kaal Vela", or "Kaal Ratri" often appears on the line immediately below or beside an auspicious Choghadiya name (for example, "Amrita" followed by "Vaar Vela"), AND/OR in the summary section of the page.
-   - Check EVERY candidate Char, Labha, Amrita, or Shubha window against the entire Choghadiya page text. If ANY part of that Choghadiya row or time range has "Vaar Vela", "Kaal Vela", or "Kaal Ratri", DISCARD IT COMPLETELY.
-3. Panchaka Rahita ONLY "Good Muhurta":
-   - Keep ONLY intervals explicitly labeled "Good Muhurta" on the Panchaka Rahita page.
-   - Discard Mrityu Panchaka, Agni Panchaka, Raja Panchaka, Chora Panchaka, and Roga Panchaka.
-4. Exact Intersection:
-   - Compute the exact minute-by-minute overlap where a clean Auspicious Choghadiya (with NO Vaar Vela / Kaal Vela / Kaal Ratri) overlaps with a Panchaka Rahita "Good Muhurta".
-   - Restrict results to the 24-hour clock day {TODAY_STR} 00:00 to {TOMORROW_STR} 00:00.
-5. Output ONLY valid JSON as a list of objects (or [] if none qualify):
-   - "start": "YYYY-MM-DD HH:MM" (24-hour local America/New_York time)
-   - "end": "YYYY-MM-DD HH:MM" (24-hour local America/New_York time)
-   - "label": e.g. "Shubha + Good Muhurta" (ONLY include qualifying windows; NEVER output excluded items)
+Return a JSON object with two arrays:
+{{
+  "choghadiya": [
+    {{
+      "name": "Choghadiya name (e.g. Shubha, Amrita, Labha, Char, Udvega, Roga, Kala)",
+      "start": "YYYY-MM-DD HH:MM",
+      "end": "YYYY-MM-DD HH:MM",
+      "raw_line": "exact matching line from CHOGHADIYA ROWS"
+    }}
+  ],
+  "panchaka_rahita": [
+    {{
+      "category": "label on that line (e.g. Good Muhurta, Mrityu Panchaka, Agni Panchaka, Raja Panchaka, Chora Panchaka, Roga Panchaka)",
+      "start": "YYYY-MM-DD HH:MM",
+      "end": "YYYY-MM-DD HH:MM",
+      "raw_line": "exact matching line from PANCHAKA RAHITA ROWS"
+    }}
+  ]
+}}
 
---- CHOGHADIYA PAGE ---
+--- CHOGHADIYA ROWS ---
 {choghadiya_text}
 
---- PANCHAKA RAHITA PAGE ---
+--- PANCHAKA RAHITA ROWS ---
 {panchaka_text}
 """
 
     raw_json = call_free_tier_hierarchy(client, prompt)
-    raw_items = json.loads(raw_json)
+    parsed = json.loads(raw_json)
 
-    clean_windows = []
-    for item in raw_items:
-        label = item.get("label", "Pure Good Muhurat").strip()
-        if any(bad in label.lower() for bad in FORBIDDEN_WORDS):
+    norm_chog_corpus = normalize_text(choghadiya_text)
+    norm_panch_corpus = normalize_text(panchaka_text)
+
+    # 1. Keep ONLY clean auspicious Choghadiya rows matching hyphen pattern & free of bad terms
+    valid_chog = []
+    for row in parsed.get("choghadiya", []):
+        raw_line = row.get("raw_line", "").strip()
+        norm_line = normalize_text(raw_line)
+
+        if not norm_line or norm_line not in norm_chog_corpus:
+            continue
+        if not is_clean_choghadiya_row(norm_line):
             continue
 
-        start_dt = datetime.strptime(item["start"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
-        end_dt = datetime.strptime(item["end"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
-        clipped = clip_to_clock_day(start_dt, end_dt, TODAY)
-        if clipped and (clipped[1] - clipped[0]) <= timedelta(hours=3):
-            clean_windows.append(
-                {
-                    "start": clipped[0],
-                    "end": clipped[1],
-                    "label": label,
-                }
-            )
+        match = GOOD_CHOG_PATTERN.search(norm_line)
+        chog_name = match.group(1).title() if match else row.get("name", "Good").strip().title()
+        if chog_name == "Chala":
+            chog_name = "Char"
 
-    clean_windows.sort(key=lambda w: w["start"])
-    return clean_windows
+        s_dt = datetime.strptime(row["start"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+        e_dt = datetime.strptime(row["end"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+        clipped = clip_to_clock_day(s_dt, e_dt, TODAY)
+        if clipped and (clipped[1] - clipped[0]) <= timedelta(hours=3):
+            valid_chog.append((clipped[0], clipped[1], chog_name))
+
+    # 2. Keep ONLY clean "Good Muhurta" rows from Panchaka Rahita
+    valid_panchaka = []
+    for row in parsed.get("panchaka_rahita", []):
+        raw_line = row.get("raw_line", "").strip()
+        cat = row.get("category", "").strip()
+        norm_line = normalize_text(raw_line)
+        norm_combined = f"{normalize_text(cat)} {norm_line}".strip()
+
+        if norm_line and norm_line not in norm_panch_corpus:
+            continue
+        if not is_clean_good_muhurta_row(norm_combined):
+            continue
+
+        s_dt = datetime.strptime(row["start"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+        e_dt = datetime.strptime(row["end"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+        clipped = clip_to_clock_day(s_dt, e_dt, TODAY)
+        if clipped and (clipped[1] - clipped[0]) <= timedelta(hours=4):
+            valid_panchaka.append((clipped[0], clipped[1]))
+
+    # 3. Deterministic exact minute-by-minute intersection in Python
+    pure_windows = []
+    for c_start, c_end, c_name in valid_chog:
+        for p_start, p_end in valid_panchaka:
+            ov_start = max(c_start, p_start)
+            ov_end = min(c_end, p_end)
+            if ov_start < ov_end:
+                pure_windows.append(
+                    {
+                        "start": ov_start,
+                        "end": ov_end,
+                        "label": f"{c_name} + Good Muhurta",
+                    }
+                )
+
+    pure_windows.sort(key=lambda w: w["start"])
+    return pure_windows
 
 
 def send_ntfy(topic: str, title: str, message: str, deliver_at: datetime | None = None):
@@ -175,8 +283,8 @@ def main():
     if not topic:
         raise RuntimeError("NTFY_TOPIC secret is not set.")
 
-    choghadiya_text = fetch_rendered_text(CHOGHADIYA_URL)
-    panchaka_text = fetch_rendered_text(PANCHAKA_URL)
+    choghadiya_text = fetch_structured_schedule(CHOGHADIYA_URL)
+    panchaka_text = fetch_structured_schedule(PANCHAKA_URL)
 
     try:
         windows = extract_pure_windows(choghadiya_text, panchaka_text)
