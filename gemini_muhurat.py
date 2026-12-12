@@ -19,7 +19,6 @@ TOMORROW_STR = (TODAY + timedelta(days=1)).strftime("%Y-%m-%d")
 CHOGHADIYA_URL = "https://www.drikpanchang.com/muhurat/choghadiya.html?geoname-id=5102729"
 PANCHAKA_URL = "https://www.drikpanchang.com/muhurat/panchaka-rahita-muhurat.html?geoname-id=5102729"
 
-# Free-tier hierarchy starting with gemini-3.8-flash (1 attempt per model; SDK handles transient retries)
 FREE_TIER_MODELS = [
     "gemini-3.8-flash",
     "gemini-3.6-flash",
@@ -27,9 +26,20 @@ FREE_TIER_MODELS = [
     "gemini-3.1-flash-lite",
 ]
 
-# Matches "Shubha - Good", "Amrita - Good", "Labha - Gain", "Char - Neutral" (with - or –)
+# Matches "Shubha - Good", "Amrita - Best", "Labha - Gain", "Char/Chara - Neutral"
 GOOD_CHOG_PATTERN = re.compile(
-    r"\b(shubha|amrita|labha|char|chala)\s*[-–]\s*(good|gain|neutral|movable)\b",
+    r"\b(shubha|amrita|labha|chara|char|chala)\s*[-–]\s*(good|best|gain|neutral|movable)\b",
+    re.IGNORECASE,
+)
+
+# Panchaka Rahita rows on Drik Panchang appear as "Shubha - Good" or "Good Muhurta"
+GOOD_PANCHAKA_PATTERN = re.compile(
+    r"\b(shubha\s*[-–]\s*good|good\s*muhurta)\b",
+    re.IGNORECASE,
+)
+
+TIME_RANGE_RE = re.compile(
+    r"(\d{1,2}:\d{2}\s*(?:AM|PM))\s*(?:to|-|–)\s*(\d{1,2}:\d{2}\s*(?:AM|PM))",
     re.IGNORECASE,
 )
 
@@ -46,12 +56,16 @@ BAD_ROW_TERMS = (
 )
 
 FORBIDDEN_PANCHAKA_TERMS = (
-    "panchaka",
     "mrityu",
     "agni",
     "raja",
     "chora",
     "roga",
+    "bad",
+    "evil",
+    "danger",
+    "risk",
+    "disease",
 )
 
 
@@ -68,15 +82,13 @@ def is_clean_choghadiya_row(row_text: str) -> bool:
 
 def is_clean_good_muhurta_row(row_text: str) -> bool:
     norm = normalize_text(row_text)
-    if "good muhurta" not in norm:
-        return False
     if any(bad in norm for bad in FORBIDDEN_PANCHAKA_TERMS):
         return False
-    return True
+    return bool(GOOD_PANCHAKA_PATTERN.search(norm))
 
 
 def fetch_structured_schedule(url: str) -> str:
-    """Extract self-contained schedule rows/cards from Drik Panchang."""
+    """Extract ONLY single-slot leaf schedule rows (exactly 1 time range per line)."""
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         page = browser.new_page()
@@ -87,17 +99,12 @@ def fetch_structured_schedule(url: str) -> str:
             """
             () => {
                 const items = [];
-                const selectors = [
-                    'tr',
-                    '.dpMuhurtaRow',
-                    '.dpTableRow',
-                    '[class*="Muhurta"]',
-                    '[class*="Choghadiya"]',
-                    '[class*="Panchaka"]'
-                ];
-                document.querySelectorAll(selectors.join(',')).forEach(el => {
+                const timeRangeRegex = /\\d{1,2}:\\d{2}\\s*(?:AM|PM)\\s*(?:to|-|–)\\s*\\d{1,2}:\\d{2}\\s*(?:AM|PM)/gi;
+                document.querySelectorAll('tr, div, li').forEach(el => {
                     const txt = el.innerText.replace(/\\s+/g, ' ').trim();
-                    if (txt && /\\d{1,2}:\\d{2}\\s*(AM|PM)/i.test(txt) && txt.length < 260) {
+                    const matches = txt.match(timeRangeRegex);
+                    // Only keep single-slot rows (1 time range, compact length)
+                    if (txt && matches && matches.length === 1 && txt.length <= 95) {
                         items.push(txt);
                     }
                 });
@@ -105,13 +112,9 @@ def fetch_structured_schedule(url: str) -> str:
             }
             """
         )
-
-        fallback_body = page.inner_text("body") if not rows else ""
         browser.close()
 
-    if rows:
-        return "\n".join(rows)[:22000]
-    return fallback_body[:22000]
+    return "\n".join(rows)[:22000]
 
 
 def clip_to_clock_day(
@@ -134,7 +137,6 @@ def clip_to_clock_day(
 
 def call_free_tier_hierarchy(client: genai.Client, prompt: str) -> str:
     last_error = None
-
     for model_name in FREE_TIER_MODELS:
         try:
             print(f"Trying free-tier model: {model_name}")
@@ -152,8 +154,28 @@ def call_free_tier_hierarchy(client: genai.Client, prompt: str) -> str:
         except Exception as exc:
             last_error = exc
             print(f"Model {model_name} failed: {exc}")
-
     raise RuntimeError(f"All free-tier models failed. Last error: {last_error}")
+
+
+def parse_exact_times_from_raw_line(
+    raw_line: str, json_start: str, json_end: str
+) -> tuple[datetime, datetime] | None:
+    """Parse start/end directly from raw_line so Gemini cannot mix up two rows."""
+    m = TIME_RANGE_RE.search(raw_line)
+    if not m:
+        return None
+
+    t1 = datetime.strptime(m.group(1).upper().replace(" ", ""), "%I:%M%p").time()
+    t2 = datetime.strptime(m.group(2).upper().replace(" ", ""), "%I:%M%p").time()
+
+    # Use the date assigned by Gemini (TODAY vs TOMORROW) after verifying the clock time matches
+    j_start_dt = datetime.strptime(json_start, "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+    j_end_dt = datetime.strptime(json_end, "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
+
+    if j_start_dt.time() != t1 or j_end_dt.time() != t2:
+        return None
+
+    return j_start_dt, j_end_dt
 
 
 def extract_pure_windows(choghadiya_text: str, panchaka_text: str) -> list[dict]:
@@ -165,25 +187,23 @@ def extract_pure_windows(choghadiya_text: str, panchaka_text: str) -> list[dict]
 
     prompt = f"""
 Today is {TODAY_STR} (overnight after midnight is {TOMORROW_STR}) in Plainsboro, NJ (America/New_York).
-Below are extracted schedule lines from Drik Panchang for Choghadiya and Panchaka Rahita.
-Each line represents a schedule row or card. Do NOT compute overlaps yourself—extract the rows accurately.
+Below are single-slot schedule rows scraped from Drik Panchang. Each line has ONE time range.
+Note: Drik Panchang lists a Hindu day from sunrise on {TODAY_STR} through early morning on {TOMORROW_STR} (rows marked "Dec 13" or after midnight belong to {TOMORROW_STR}).
 
-Return a JSON object with two arrays:
+Extract the rows into JSON:
 {{
   "choghadiya": [
     {{
-      "name": "Choghadiya name (e.g. Shubha, Amrita, Labha, Char, Udvega, Roga, Kala)",
       "start": "YYYY-MM-DD HH:MM",
       "end": "YYYY-MM-DD HH:MM",
-      "raw_line": "exact matching line from CHOGHADIYA ROWS"
+      "raw_line": "copy exact line verbatim from CHOGHADIYA ROWS"
     }}
   ],
   "panchaka_rahita": [
     {{
-      "category": "label on that line (e.g. Good Muhurta, Mrityu Panchaka, Agni Panchaka, Raja Panchaka, Chora Panchaka, Roga Panchaka)",
       "start": "YYYY-MM-DD HH:MM",
       "end": "YYYY-MM-DD HH:MM",
-      "raw_line": "exact matching line from PANCHAKA RAHITA ROWS"
+      "raw_line": "copy exact line verbatim from PANCHAKA RAHITA ROWS"
     }}
   ]
 }}
@@ -198,47 +218,49 @@ Return a JSON object with two arrays:
     raw_json = call_free_tier_hierarchy(client, prompt)
     parsed = json.loads(raw_json)
 
-    norm_chog_corpus = normalize_text(choghadiya_text)
-    norm_panch_corpus = normalize_text(panchaka_text)
+    norm_chog_lines = {normalize_text(line) for line in choghadiya_text.splitlines() if line.strip()}
+    norm_panch_lines = {normalize_text(line) for line in panchaka_text.splitlines() if line.strip()}
 
-    # 1. Keep ONLY clean auspicious Choghadiya rows matching hyphen pattern & free of bad terms
+    # 1. Validate Choghadiya rows against exact single-line set + hyphen pattern + bad terms
     valid_chog = []
     for row in parsed.get("choghadiya", []):
         raw_line = row.get("raw_line", "").strip()
         norm_line = normalize_text(raw_line)
 
-        if not norm_line or norm_line not in norm_chog_corpus:
+        if norm_line not in norm_chog_lines:
             continue
         if not is_clean_choghadiya_row(norm_line):
             continue
 
+        times = parse_exact_times_from_raw_line(raw_line, row["start"], row["end"])
+        if not times:
+            continue
+
         match = GOOD_CHOG_PATTERN.search(norm_line)
-        chog_name = match.group(1).title() if match else row.get("name", "Good").strip().title()
-        if chog_name == "Chala":
+        chog_name = match.group(1).title()
+        if chog_name in ("Chara", "Chala"):
             chog_name = "Char"
 
-        s_dt = datetime.strptime(row["start"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
-        e_dt = datetime.strptime(row["end"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
-        clipped = clip_to_clock_day(s_dt, e_dt, TODAY)
+        clipped = clip_to_clock_day(times[0], times[1], TODAY)
         if clipped and (clipped[1] - clipped[0]) <= timedelta(hours=3):
             valid_chog.append((clipped[0], clipped[1], chog_name))
 
-    # 2. Keep ONLY clean "Good Muhurta" rows from Panchaka Rahita
+    # 2. Validate Panchaka Rahita rows against exact single-line set + Good pattern
     valid_panchaka = []
     for row in parsed.get("panchaka_rahita", []):
         raw_line = row.get("raw_line", "").strip()
-        cat = row.get("category", "").strip()
         norm_line = normalize_text(raw_line)
-        norm_combined = f"{normalize_text(cat)} {norm_line}".strip()
 
-        if norm_line and norm_line not in norm_panch_corpus:
+        if norm_line not in norm_panch_lines:
             continue
-        if not is_clean_good_muhurta_row(norm_combined):
+        if not is_clean_good_muhurta_row(norm_line):
             continue
 
-        s_dt = datetime.strptime(row["start"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
-        e_dt = datetime.strptime(row["end"], "%Y-%m-%d %H:%M").replace(tzinfo=TZ)
-        clipped = clip_to_clock_day(s_dt, e_dt, TODAY)
+        times = parse_exact_times_from_raw_line(raw_line, row["start"], row["end"])
+        if not times:
+            continue
+
+        clipped = clip_to_clock_day(times[0], times[1], TODAY)
         if clipped and (clipped[1] - clipped[0]) <= timedelta(hours=4):
             valid_panchaka.append((clipped[0], clipped[1]))
 
@@ -315,10 +337,8 @@ def main():
     summary_body = "\n".join(lines)
     print("TODAY'S PURE WINDOWS:\n" + summary_body)
 
-    # 1. Immediate summary for today's 12:00 AM - 12:00 AM clock window
     send_ntfy(topic, f"Pure Good Muhurat ({TODAY_STR})", summary_body)
 
-    # 2. Schedule exact-minute alerts for windows starting in the future
     now_refresh = datetime.now(TZ)
     for w in windows:
         if w["start"] > now_refresh + timedelta(seconds=30):
